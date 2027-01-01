@@ -1,0 +1,3 @@
+# L'empreinte SHA-256 des ontologies est vérifiée au chargement :
+# Git ne doit jamais convertir leurs fins de ligne.
+*.owl -text

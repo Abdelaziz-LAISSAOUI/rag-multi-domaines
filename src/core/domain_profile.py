@@ -86,6 +86,10 @@ class DomainProfile:
         # vient s'ajouter à la liste générique dans ai_scraper.py
         self.scraper_hub_domains: list[str] = raw.get("scraper_hub_domains", [])
 
+        # Regex on the full URL (lowercase) of pages to scrape directly even
+        # though they look like an index page
+        self.scraper_direct_patterns: list[str] = raw.get("scraper_direct_patterns", [])
+
         self.source_urls: list[str] = raw.get("source_urls", [])
 
         # Regex (compiled case-insensitive by the consumers) that spots

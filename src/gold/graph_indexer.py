@@ -43,6 +43,7 @@ import re
 
 from tqdm import tqdm
 
+from src.core.config_loader import CONFIG
 from src.core.domain_profile import CURRENT_DOMAIN
 from src.core.mongo_manager import MONGO_CORE
 from src.core.neo4j_client import get_driver
@@ -310,7 +311,12 @@ def process_graph_indexing():
     print(f"🚀 Found {total_to_process} new chunks to index...")
 
     # Fetch _ids upfront: closes the cursor immediately, avoiding CursorNotFound on long runs.
-    chunk_ids = [doc["_id"] for doc in MONGO_CORE.chunks_collection.find(query, {"_id": 1})]
+    # [graph] max_chunks_per_run spreads the work over several runs when the API
+    # quota is small (0 = no cap); the remaining chunks are picked up next time.
+    max_chunks = CONFIG.getint("graph", "max_chunks_per_run", fallback=0)
+    chunk_ids = [
+        doc["_id"] for doc in MONGO_CORE.chunks_collection.find(query, {"_id": 1}).limit(max_chunks)
+    ]
 
     success_count = error_count = accepted_total = rejected_total = 0
 

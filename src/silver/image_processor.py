@@ -30,7 +30,7 @@ from src.core.config_loader import CONFIG
 from src.core.domain_profile import CURRENT_DOMAIN
 from src.core.embeddings import EMBEDDING_CORE
 from src.core.file_manager import compute_sha256
-from src.core.llm_client import LLM_CORE
+from src.core.llm_client import LLM_CORE, vision_model_id
 from src.core.mongo_manager import MONGO_CORE
 from src.silver.multilingual_processor import _build_page_heading_lookup
 
@@ -56,7 +56,7 @@ def _compute_cache_version() -> str:
     to vectorize it.
 
     The vision model is read the same way LLM_CORE resolves it
-    ([mistral] vision_model in config.ini, matching what
+    (vision_model_id(), matching what
     generate_vision_description() actually calls), so swapping models —
     a version bump, or switching to a cheaper/different vision model for
     a new domain — changes the fingerprint too, not just persona/embedding
@@ -71,7 +71,7 @@ def _compute_cache_version() -> str:
     at all, or entries cached under a since-changed vision model) simply
     fail the match too.
     """
-    vision_model = CONFIG.get("mistral", "vision_model", fallback="")
+    vision_model = vision_model_id()
     fingerprint_input = (
         CURRENT_DOMAIN.build_image_caption_system_prompt()
         + "||" + EMBEDDING_CORE.model_name
@@ -284,6 +284,11 @@ def process_document_images(doc: dict) -> tuple[str, int]:
     # previously caused two distinct images to land on the same chunk_index,
     # which the gold-layer indexer used (in part) to build point IDs, causing
     # one of the two images to silently overwrite the other in Qdrant/ES.
+    # Optional cap, useful with a small daily API quota (0 = no cap)
+    max_images = CONFIG.getint("vlm", "max_images_per_document", fallback=0)
+    if max_images:
+        images = images[:max_images]
+
     saved = 0
     for image_entry in images:
         try:

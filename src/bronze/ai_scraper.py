@@ -6,7 +6,9 @@ import re
 import random
 import uuid
 import fitz  # PyMuPDF
+import requests
 from datetime import datetime
+from langdetect import detect
 from tqdm import tqdm
 from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
@@ -15,11 +17,12 @@ from playwright.sync_api import sync_playwright
 from agno.tools import Toolkit
 
 # --- CORE ARCHITECTURE IMPORTS ---
+from src.bronze.robots import USER_AGENT, crawl_delay, is_allowed
 from src.core.config_loader import CONFIG
 from src.core.domain_profile import CURRENT_DOMAIN
 from src.core.mongo_manager import MONGO_CORE
 from src.core.file_manager import compute_sha256
-from src.core.llm_client import LLM_CORE
+from src.core.llm_client import LLM_CORE, MISTRAL_DISABLED
 
 # ==========================================================
 # 1. URL CONTENT SCORER
@@ -90,6 +93,51 @@ def is_auth_gateway_url(url: str) -> bool:
     return any(re.search(pattern, path) for pattern in _AUTH_GATEWAY_PATTERNS)
 
 
+# Site services and corporate pages (search, help, legal notices, jobs,
+# annual reports): never documents, whatever
+# other signals their URL contains.
+_UTILITY_PATTERNS = [
+    r'/(recherche|search|quicksearch|rechercher)([./]|$)', r'\.quicksearch',
+    r'/aide', r'/faq', r'/assistance', r'/help([./-]|$)',
+    r'/mentions-legales', r'/legal', r'confidentialite', r'/privacy', r'/cookies?([./-]|$)',
+    r'/(cgu|cgv)([./-]|$)', r'conditions-generales', r'/accessibilite([./]|$)',
+    r'plan-strategique', r'rapport-(annuel|d-?activite)',
+    r'/offres?-emploi', r'/recrutement', r'/carrieres?([./-]|$)',
+]
+
+# Page regions holding the site's own navigation rather than its content
+_SITE_CHROME = (
+    "header, footer, nav, [role=navigation], [role=contentinfo], [role=banner]"
+)
+
+_CONTENT_CONTAINERS = [
+    "main", "article", '[role="main"]', ".main-content", "#main-content",
+    ".content", ".page-content", "#content",
+]
+
+# Above this share of link text, a page is an index rather than a document.
+# Measured on real pages: articles stay under 0.4, indexes exceed 0.8.
+_MAX_LINK_DENSITY = 0.6
+
+# Below this, a page with a single PDF is only that PDF's presentation page
+_THIN_PAGE_CHARS = 3000
+
+
+def is_utility_url(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return any(re.search(pattern, path) for pattern in _UTILITY_PATTERNS)
+
+
+def has_descriptive_slug(url: str) -> bool:
+    """True for article-like URLs: last path segment made of 5+ words."""
+    slug = urlparse(url).path.rstrip("/").split("/")[-1]
+    return len([word for word in re.split(r"[-_]", slug) if word]) >= 5
+
+
+def _bare_host(url: str) -> str:
+    return urlparse(url).netloc.lower().removeprefix("www.")
+
+
 def score_url(url: str) -> int:
     """
     Score a URL by how likely it is to contain useful technical content
@@ -107,7 +155,7 @@ def score_url(url: str) -> int:
       -1  if path depth <= 1        (shallow paths = navigation)
       +1  if slug is >= 20 chars    (long slug = descriptive article URL)
     """
-    if is_auth_gateway_url(url):
+    if is_auth_gateway_url(url) or is_utility_url(url):
         return -99  # hard discard — never worth harvesting as content
 
     url_lower = url.lower()
@@ -153,7 +201,6 @@ def classify_url_mode(url: str) -> str:
     parsed = urlparse(url)
     domain = parsed.netloc.lower()
     path = parsed.path.lower()
-    query = parsed.query.lower()
 
     # Always treat document viewers as DIRECT
     if "scribd.com" in domain:
@@ -162,9 +209,11 @@ def classify_url_mode(url: str) -> str:
         return "DIRECT"
     if "slideshare.net" in domain:
         return "DIRECT"
-    if "inrs.fr" in domain and ("media.html" in path or "refinrs=" in query):
+    if any(re.search(p, url.lower()) for p in CURRENT_DOMAIN.scraper_direct_patterns):
         return "DIRECT"
     if url.lower().endswith(('.pdf', '.docx', '.txt')):
+        return "DIRECT"
+    if has_descriptive_slug(url):
         return "DIRECT"
 
     # Known hub domains / patterns — comes entirely from the active domain
@@ -256,7 +305,9 @@ def run_agent_with_retry(agent, prompt, max_retries=3):
         except Exception as e:
             error_str = str(e)
             error_lower = error_str.lower()
-            if "tool_use_failed" in error_lower or "failed to call a function" in error_lower:
+            if not MISTRAL_DISABLED and (
+                "tool_use_failed" in error_lower or "failed to call a function" in error_lower
+            ):
                 # Groq/Llama malformed tool-call — rebuild agent with Mistral and retry
                 logging.warning("⚠️ Agent tool-call formatting error — rebuilding with Mistral fallback")
                 try:
@@ -329,22 +380,65 @@ class InteractiveBrowserToolkit(Toolkit):
             self.playwright = sync_playwright().start()
             self.browser = self.playwright.chromium.launch(headless=self.headless)
             self.context = self.browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
+                user_agent=USER_AGENT,
                 accept_downloads=True,
                 locale="fr-FR",
             )
+            # Covers every navigation, including clicks made by the agent
+            self.context.route("**/*", self._block_disallowed_navigation)
             self.page = self.context.new_page()
             return "Browser started successfully."
         except Exception as e:
             return f"Failed to start browser: {e}"
 
+    @staticmethod
+    def _block_disallowed_navigation(route):
+        request = route.request
+        if request.is_navigation_request() and not is_allowed(request.url):
+            print(f"  🚫 Blocked by robots.txt: {request.url}")
+            route.abort()
+        else:
+            route.continue_()
+
     # ------------------------------------------------------------------
     # Smart scraper — zero LLM calls for deterministic pages
     # ------------------------------------------------------------------
+
+    def _content_length(self) -> int:
+        """Number of characters in the page's main content."""
+        return self.page.evaluate("""(containers) => {
+            const el = containers.map(s => document.querySelector(s))
+                .find(e => e && e.innerText && e.innerText.trim().length > 200);
+            return el ? el.innerText.trim().length : 0;
+        }""", _CONTENT_CONTAINERS)
+
+    def _read_remote_pdf(self, pdf_url: str, page_url: str) -> dict | None:
+        """
+        Download a PDF and structure it. Uses requests because Playwright's
+        goto() raises "Download is starting" on many servers.
+        """
+        response = requests.get(
+            pdf_url, headers={"User-Agent": USER_AGENT}, timeout=30, stream=True
+        )
+        response.raise_for_status()
+        save_path = f"temp_{uuid.uuid4().hex}.pdf"
+        with open(save_path, "wb") as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+        self.downloaded_files.append(save_path)
+
+        pdf_data = json.loads(self.read_downloaded_pdf())
+        raw_text = pdf_data.get("text", "")
+        if len(raw_text) <= 200:
+            return None
+        print(f"  ⚡ Smart scrape: PDF read ({len(raw_text)} chars), processing with LLM")
+        result = _process_raw_content_with_llm(raw_text, page_url)
+        if result:
+            result["page_map"] = pdf_data.get("pages", [])
+            result["section_headings"] = pdf_data.get("headings", [])
+            result["total_pages"] = pdf_data.get("total_pages", 1)
+            result["images"] = pdf_data.get("images", [])
+        return result
 
     def smart_scrape(self, url: str) -> dict | None:
         """
@@ -364,44 +458,25 @@ class InteractiveBrowserToolkit(Toolkit):
             self.start_browser()
 
         try:
+            # Leave the previous page first: if this URL fails, the text-based
+            # fallback must not store the previous page's text under this URL.
+            self.page.goto("about:blank")
+
             # ── Step 1: Direct PDF URL ────────────────────────────────────
             if url.lower().endswith(".pdf") or ".pdf?" in url.lower():
                 print(f"  ⚡ Smart scrape: direct PDF")
                 try:
-                    import requests as _requests
-                    # Use requests for direct PDF downloads — Playwright's goto()
-                    # throws "Download is starting" for PDFs on many servers
-                    headers = {"User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/120.0.0.0 Safari/537.36"
-                    )}
-                    r = _requests.get(url, headers=headers, timeout=30, stream=True)
-                    r.raise_for_status()
-                    save_path = f"temp_{uuid.uuid4().hex}.pdf"
-                    with open(save_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=8192):
-                            f.write(chunk)
-                    self.downloaded_files.append(save_path)
-                    pdf_result = self.read_downloaded_pdf()
-                    if isinstance(pdf_result, str) and len(pdf_result) > 200:
-                        nested = clean_and_parse_json(pdf_result) if "{" in pdf_result else {}
-                        raw_text = nested.get("text", pdf_result)
-                        print(f"  ⚡ Smart scrape: PDF read ({len(raw_text)} chars), processing with LLM")
-                        llm_result = _process_raw_content_with_llm(raw_text, url)
-                        if llm_result:
-                            llm_result["page_map"] = nested.get("pages", [])
-                            llm_result["section_headings"] = nested.get("headings", [])
-                            llm_result["total_pages"] = nested.get("total_pages", 1)
-                            llm_result["images"] = nested.get("images", [])
-                            return llm_result
+                    return self._read_remote_pdf(url, url)
                 except Exception as e:
                     print(f"  ⚠️ Direct PDF download failed: {e}")
                     return None
 
             # ── Step 2: Navigate and look for PDF links ───────────────────
             print(f"  ⚡ Smart scrape: navigating")
-            self.page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            response = self.page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            if response and response.status >= 400:
+                print(f"  ⏭️  HTTP {response.status}: {url}")
+                return "UNREACHABLE"
             # Wait for any JS redirects to settle
             time.sleep(3)
             try:
@@ -424,60 +499,44 @@ class InteractiveBrowserToolkit(Toolkit):
 
             # Collect all PDF href links — retry once if context was destroyed by navigation
             try:
-                pdf_links = self.page.evaluate("""() => {
+                pdf_links = self.page.evaluate("""(chrome) => {
                     return Array.from(document.querySelectorAll('a[href$=".pdf"], a[href*=".pdf?"]'))
+                        .filter(a => !a.closest(chrome))
                         .map(a => a.href)
                         .filter(h => h && h.startsWith('http'));
-                }""")
+                }""", _SITE_CHROME)
             except Exception as ctx_err:
                 if "context was destroyed" in str(ctx_err).lower() or "execution context" in str(ctx_err).lower():
                     # Page navigated mid-evaluation — wait and retry once
                     time.sleep(3)
                     try:
                         self.page.wait_for_load_state("domcontentloaded", timeout=10000)
-                        pdf_links = self.page.evaluate("""() => {
+                        pdf_links = self.page.evaluate("""(chrome) => {
                             return Array.from(document.querySelectorAll('a[href$=".pdf"], a[href*=".pdf?"]'))
+                                .filter(a => !a.closest(chrome))
                                 .map(a => a.href)
                                 .filter(h => h && h.startsWith('http'));
-                        }""")
+                        }""", _SITE_CHROME)
                     except Exception:
                         pdf_links = []
                 else:
                     pdf_links = []
 
-            # If exactly one PDF link — download it unambiguously via requests
-            # (Playwright's expect_download times out on servers that serve PDFs
-            #  via redirect or inline Content-Disposition — use requests instead)
-            if len(pdf_links) == 1:
-                print(f"  ⚡ Smart scrape: single PDF found, downloading")
-                try:
-                    import requests as _requests
-                    headers = {"User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/120.0.0.0 Safari/537.36"
-                    )}
-                    r = _requests.get(pdf_links[0], headers=headers, timeout=30, stream=True)
-                    r.raise_for_status()
-                    save_path = f"temp_{uuid.uuid4().hex}.pdf"
-                    with open(save_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=8192):
-                            f.write(chunk)
-                    self.downloaded_files.append(save_path)
-                    pdf_result = self.read_downloaded_pdf()
-                    if isinstance(pdf_result, str) and len(pdf_result) > 200:
-                        nested = clean_and_parse_json(pdf_result) if "{" in pdf_result else {}
-                        raw_text = nested.get("text", pdf_result)
-                        print(f"  ⚡ Smart scrape: PDF read ({len(raw_text)} chars), processing with LLM")
-                        llm_result = _process_raw_content_with_llm(raw_text, url)
-                        if llm_result:
-                            llm_result["page_map"] = nested.get("pages", [])
-                            llm_result["section_headings"] = nested.get("headings", [])
-                            llm_result["total_pages"] = nested.get("total_pages", 1)
-                            llm_result["images"] = nested.get("images", [])
-                            return llm_result
-                except Exception as e:
-                    print(f"  ⚠️ Single PDF download failed: {e}")
+            # A single PDF on a page with little text: the page only presents
+            # that PDF, so read the PDF. Otherwise both are documents; the PDF
+            # is returned as "linked_pdf" to be stored under its own URL.
+            pdf_links = [link for link in dict.fromkeys(pdf_links) if score_url(link) >= 0]
+            linked_pdf = None
+            if len(pdf_links) == 1 and is_allowed(pdf_links[0]):
+                linked_pdf = pdf_links[0]
+                if self._content_length() < _THIN_PAGE_CHARS:
+                    print(f"  ⚡ Smart scrape: single PDF found, downloading")
+                    try:
+                        pdf_result = self._read_remote_pdf(linked_pdf, url)
+                        if pdf_result:
+                            return pdf_result
+                    except Exception as e:
+                        print(f"  ⚠️ Single PDF download failed: {e}")
 
             # ── Step 3: Read page text, then process with LLM ───────────
             # Retry get_webpage_text once if execution context was destroyed
@@ -498,6 +557,9 @@ class InteractiveBrowserToolkit(Toolkit):
             if isinstance(page_data, str) and len(page_data) > 500:
                 nested = clean_and_parse_json(page_data) if "{" in page_data else {}
                 text = nested.get("text", page_data)
+                if nested.get("link_density", 0) > _MAX_LINK_DENSITY:
+                    print(f"  ⏭️  Skipped (list of links, not a document): {url}")
+                    return "NOT_A_DOCUMENT"
                 if len(text.strip()) > 300:
                     print(f"  ⚡ Smart scrape: page text extracted ({len(text)} chars), processing with LLM")
                     llm_result = _process_raw_content_with_llm(text, url)
@@ -505,6 +567,7 @@ class InteractiveBrowserToolkit(Toolkit):
                         llm_result["page_map"] = nested.get("pages", [])
                         llm_result["section_headings"] = nested.get("headings", [])
                         llm_result["total_pages"] = 1
+                        llm_result["linked_pdf"] = linked_pdf
                         llm_result["images"] = [
                             {"source_type": "url", "url": u, "page": None}
                             for u in nested.get("image_urls", [])
@@ -555,6 +618,8 @@ class InteractiveBrowserToolkit(Toolkit):
             '/publications/', '/catalog', '/catalogue', '/library',
         ]
         path = urlparse(url).path.lower().rstrip('/')
+        if path.endswith('.pdf') or has_descriptive_slug(url):
+            return False
         return any(path.endswith(frag.rstrip('/')) or frag in path
                    for frag in catalog_fragments)
 
@@ -575,10 +640,15 @@ class InteractiveBrowserToolkit(Toolkit):
             self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             time.sleep(1)
 
-            hrefs = self.page.evaluate("""() => {
-                return Array.from(document.querySelectorAll('a[href]'))
-                       .map(a => a.href);
-            }""")
+            # Menus and footers repeat on every page of a site: their links
+            # say nothing about this hub. Keep them only if there is no other.
+            hrefs = self.page.evaluate("""(chrome) => {
+                const links = Array.from(document.querySelectorAll('a[href]'));
+                const content = links.filter(a => !a.closest(chrome));
+                return [...new Set((content.length ? content : links).map(a => a.href))];
+            }""", _SITE_CHROME)
+            # The hub may redirect to another host (www., renamed site)
+            hosts = {_bare_host(f"//{base_domain}"), _bare_host(self.page.url)}
 
             scored = []
             for link in hrefs:
@@ -588,10 +658,9 @@ class InteractiveBrowserToolkit(Toolkit):
                     continue
                 if '#' in link:
                     continue
-                parsed = urlparse(link)
-                if parsed.netloc and parsed.netloc != base_domain:
+                if _bare_host(link) not in hosts:
                     continue
-                if link in seen:
+                if link in seen or not is_allowed(link):
                     continue
                 s = score_url(link)
                 if s >= 0:
@@ -839,6 +908,18 @@ class InteractiveBrowserToolkit(Toolkit):
         time.sleep(1)
 
         try:
+            # Share of the text that is link labels: high on index pages.
+            # Measured before the DOM is stripped below.
+            link_density = self.page.evaluate("""([containers, chrome]) => {
+                const el = containers.map(s => document.querySelector(s))
+                    .find(e => e && e.innerText && e.innerText.trim().length > 200) || document.body;
+                const total = el.innerText.trim().length;
+                const linked = Array.from(el.querySelectorAll('a'))
+                    .filter(a => !a.closest(chrome))
+                    .reduce((sum, a) => sum + a.innerText.trim().length, 0);
+                return total ? Math.min(1, linked / total) : 0;
+            }""", [_CONTENT_CONTAINERS, _SITE_CHROME])
+
             # Strip non-content elements
             self.page.evaluate("""() => {
                 const selectors = [
@@ -855,12 +936,7 @@ class InteractiveBrowserToolkit(Toolkit):
             }""")
 
             # Prefer semantic content container
-            text = self.page.evaluate("""() => {
-                const containers = [
-                    'main', 'article', '[role="main"]',
-                    '.main-content', '#main-content', '.content',
-                    '.page-content', '#content',
-                ];
+            text = self.page.evaluate("""(containers) => {
                 for (const sel of containers) {
                     const el = document.querySelector(sel);
                     if (el && el.innerText && el.innerText.trim().length > 200) {
@@ -868,7 +944,7 @@ class InteractiveBrowserToolkit(Toolkit):
                     }
                 }
                 return document.body ? document.body.innerText : '';
-            }""")
+            }""", _CONTENT_CONTAINERS)
 
             # Extract headings for section-level context
             headings = self.page.evaluate("""() => {
@@ -912,6 +988,7 @@ class InteractiveBrowserToolkit(Toolkit):
                 "headings": headings[:40],
                 "char_count": len(text),
                 "image_urls": image_urls,
+                "link_density": link_density,
             })
 
         except Exception as e:
@@ -1127,6 +1204,18 @@ def build_doc_id(url: str) -> str:
 # 7. MAIN SCRAPE LOOP
 # ==========================================================
 
+def _metadata_without_llm(raw_text: str, url: str) -> dict:
+    """Title = first meaningful line, language = langdetect. No LLM call."""
+    text = re.sub(r"\[PAGE \d+\]", "", raw_text)
+    lines = (line.strip() for line in text.splitlines())
+    title = next((line for line in lines if len(line) > 10), url)
+    return {
+        "document_id": build_doc_id(url),
+        "title": title[:200],
+        "language": detect(text[:5000]),
+    }
+
+
 def _process_raw_content_with_llm(raw_text: str, url: str) -> dict | None:
     """
     Pass raw text (from Playwright) to the LLM for structured extraction.
@@ -1154,12 +1243,10 @@ def _process_raw_content_with_llm(raw_text: str, url: str) -> dict | None:
         "document_id": "str — a short slug derived from the document title, lowercase, hyphens only",
         "title": "str — the document title",
         "language": "str — ISO 639-1 language code (fr, en, de, es...)",
-        "raw_text": "str — the full cleaned content to store",
     }
     system_prompt = (
         f"You are a document processing assistant for a {CURRENT_DOMAIN.domain_label} knowledge base. "
         "Given raw text extracted from a webpage or PDF, extract structured metadata. "
-        "Preserve the full text content in raw_text — do not summarize or truncate it. "
         "Detect the language accurately. Generate a concise document_id slug."
     )
     user_prompt = (
@@ -1168,6 +1255,11 @@ def _process_raw_content_with_llm(raw_text: str, url: str) -> dict | None:
     )
     try:
         result = LLM_CORE.generate_structured_json(system_prompt, user_prompt, schema)
+        # On failure the client returns {"error": ...} instead of raising.
+        # The text itself is fine, so keep it with metadata read from it.
+        if "error" in result:
+            logging.warning(f"⚠️ LLM metadata unavailable for {url}: {result['error']}")
+            result = _metadata_without_llm(raw_text, url)
         # Ensure raw_text is the full content, not just the truncated prompt version
         result["raw_text"] = raw_text
         return result
@@ -1176,7 +1268,25 @@ def _process_raw_content_with_llm(raw_text: str, url: str) -> dict | None:
         return None
 
 
-def scrape_multilingual_sources():
+def _is_duplicate(content_hash: str, url: str) -> bool:
+    """True if the same text is already stored under another URL."""
+    existing = MONGO_CORE.raw_collection.find_one(
+        {"content_hash": content_hash, "source_url": {"$ne": url}}, {"source_url": 1}
+    )
+    if existing:
+        print(f"  ⏭️  Skipped (same content as {existing['source_url']})")
+    return existing is not None
+
+
+def _count_raw_docs() -> int:
+    return MONGO_CORE.raw_collection.count_documents({})
+
+
+def scrape_multilingual_sources(limit: int | None = None, per_source: int | None = None):
+    """
+    limit:      stop after this many new documents in total.
+    per_source: keep at most this many new documents per seed URL.
+    """
     print("--- BRONZE LAYER: AI Scraper with Rate Limit Protection ---")
     print(f"🌐 Domain: {CURRENT_DOMAIN.domain_label}")
 
@@ -1206,22 +1316,40 @@ def scrape_multilingual_sources():
 
     try:
         browser_kit.start_browser()
+        initial_count = _count_raw_docs()
 
         for seed in seed_urls:
             if not seed or seed.startswith("#"):
+                continue
+
+            seed_count = _count_raw_docs()
+            if limit is not None and seed_count - initial_count >= limit:
+                print(f"\n🏁 Limit of {limit} new documents reached.")
+                break
+
+            if not is_allowed(seed):
+                print(f"\n🚫 Skipped (robots.txt): {seed}")
                 continue
 
             mode = classify_url_mode(seed)
             print(f"\n🌱 Processing Seed: {seed} [MODE: {mode}]")
 
             if mode == "HUB":
-                target_links = browser_kit.harvest_links(seed, limit=25)
+                target_links = browser_kit.harvest_links(
+                    seed, limit=25 if per_source is None else min(25, max(5, per_source * 3))
+                )
                 if not target_links:
                     target_links = [seed]
             else:
                 target_links = [seed]
 
             for i, url in enumerate(target_links):
+                current_count = _count_raw_docs()
+                if limit is not None and current_count - initial_count >= limit:
+                    break
+                if per_source is not None and current_count - seed_count >= per_source:
+                    break
+
                 print(f"\nProcessing {i + 1}/{len(target_links)}: {url}")
 
                 # Skip authentication/session gateway URLs outright — these
@@ -1233,8 +1361,9 @@ def scrape_multilingual_sources():
                     print(f"  ⏭️  Skipped (authentication/session gateway URL)")
                     continue
 
-                # Politeness delay
-                time.sleep(random.uniform(3, 7))
+                if not is_allowed(url):
+                    print(f"  🚫 Skipped (robots.txt)")
+                    continue
 
                 if MONGO_CORE.raw_collection.find_one({"source_url": url}):
                     print(f"  ⏭️  Skipped (Already Indexed)")
@@ -1243,6 +1372,9 @@ def scrape_multilingual_sources():
                 if url.lower().startswith("javascript:"):
                     print(f"  ⏭️  Skipped (javascript: pseudo-URL)")
                     continue
+
+                # Politeness delay — longer if the site asks for it
+                time.sleep(max(random.uniform(3, 7), crawl_delay(url)))
 
                 # Ensure browser is alive
                 if not browser_kit.browser or not browser_kit.context:
@@ -1254,8 +1386,7 @@ def scrape_multilingual_sources():
                     # ── Fast path: try Playwright-native scrape (zero LLM calls) ──
                     smart_result = browser_kit.smart_scrape(url)
 
-                    if smart_result == "UNREACHABLE":
-                        print(f"  ⏭️  Skipped (unreachable)")
+                    if smart_result in ("UNREACHABLE", "NOT_A_DOCUMENT"):
                         continue
 
                     if smart_result is not None:
@@ -1263,6 +1394,9 @@ def scrape_multilingual_sources():
                         data = smart_result
                         title    = data.get("title", url)
                         language = data.get("language", "fr")
+                        linked_pdf = data.get("linked_pdf")
+                        if linked_pdf and linked_pdf not in target_links:
+                            target_links.append(linked_pdf)
                         raw_text = data.get("raw_text", "")
                         page_map = data.get("page_map", [])
                         section_headings = data.get("section_headings", [])
@@ -1272,6 +1406,8 @@ def scrape_multilingual_sources():
                             continue
 
                         content_hash = compute_sha256(raw_text.encode("utf-8"))
+                        if _is_duplicate(content_hash, url):
+                            continue
                         # Build unique ID from the FULL url (path + query),
                         # not just netloc+path — see build_doc_id() docstring.
                         doc_id = build_doc_id(url)
@@ -1309,6 +1445,8 @@ def scrape_multilingual_sources():
                                 if not _result.get("document_id"):
                                     _result["document_id"] = build_doc_id(url)
                                 _hash = compute_sha256(_result["raw_text"].encode("utf-8"))
+                                if _is_duplicate(_hash, url):
+                                    continue
                                 MONGO_CORE.save_raw_doc({
                                     **_result,
                                     "source_url": url,
@@ -1349,6 +1487,8 @@ def scrape_multilingual_sources():
 
                     # Enrich metadata
                     content_hash = compute_sha256(data["raw_text"].encode("utf-8"))
+                    if _is_duplicate(content_hash, url):
+                        continue
                     data["content_hash"] = content_hash
                     data["source_url"] = url
                     data["ingested_at"] = datetime.now()

@@ -8,6 +8,7 @@ from mistralai import Mistral
 from groq import Groq
 from huggingface_hub import InferenceClient
 from agno.agent import Agent
+from agno.models.groq import Groq as GroqChat
 from agno.models.mistral import MistralChat
 from src.core.config_loader import CONFIG
 from src.core.domain_profile import CURRENT_DOMAIN
@@ -162,9 +163,15 @@ MISTRAL_DISABLED = CONFIG.getboolean("mistral", "disabled", fallback=False)
 if MISTRAL_DISABLED:
     logging.warning(
         "⚠️ [mistral] disabled = true — ALL text generation is being routed "
-        "to Groq regardless of language, and image captioning is disabled "
-        "entirely (no vision fallback exists for Groq in this client)."
+        "to Groq regardless of language, as well as image captioning "
+        "([groq] vision_model) and the scraping agent."
     )
+
+
+def vision_model_id() -> str:
+    """Model that actually captions images, given the active provider."""
+    section = "groq" if MISTRAL_DISABLED else "mistral"
+    return CONFIG.get(section, "vision_model", fallback="mistral-large-latest")
 
 
 class _RateLimiter:
@@ -238,6 +245,11 @@ _MISTRAL_RATE_LIMITER = _RateLimiter(
 _GROQ_RATE_LIMITER = _RateLimiter(
     calls_per_minute=CONFIG.getfloat("groq", "calls_per_minute", fallback=25)
 )
+
+
+# Groq counts the reserved output in its tokens-per-minute quota, so a small
+# quota calls for a smaller reservation.
+_GROQ_MAX_OUTPUT_TOKENS = CONFIG.getint("groq", "max_output_tokens", fallback=4096)
 
 
 def _sleep_with_jitter(base_seconds: float):
@@ -457,7 +469,7 @@ class LLMClient:
                                 ],
                                 response_format={"type": "json_object"},
                                 temperature=0.1,
-                                max_tokens=4096
+                                max_tokens=_GROQ_MAX_OUTPUT_TOKENS
                             )
                             content = response.choices[0].message.content.strip()
                         else:
@@ -488,7 +500,7 @@ class LLMClient:
                             ],
                             response_format={"type": "json_object"},
                             temperature=0.1,
-                            max_tokens=4096
+                            max_tokens=_GROQ_MAX_OUTPUT_TOKENS
                         )
                         content = response.choices[0].message.content.strip()
                     else:
@@ -568,20 +580,21 @@ class LLMClient:
         if not image_source:
             return ""
 
-        if MISTRAL_DISABLED:
-            logging.info(
-                "⏩ Skipping image captioning — [mistral] disabled = true and "
-                "no vision fallback exists for Groq in this client."
-            )
-            return ""
-
         system_prompt = system_prompt or CURRENT_DOMAIN.build_image_caption_system_prompt()
-        model_id = CONFIG.get("mistral", "vision_model", fallback="mistral-large-latest")
+        model_id = vision_model_id()
+        if MISTRAL_DISABLED and not self.groq_client:
+            logging.warning("⏩ Skipping image captioning — no provider configured.")
+            return ""
 
         for attempt in range(max_retries):
             try:
-                _MISTRAL_RATE_LIMITER.wait()
-                response = self.mistral_client.chat.complete(
+                if MISTRAL_DISABLED:
+                    _GROQ_RATE_LIMITER.wait()
+                    complete, image_url = self.groq_client.chat.completions.create, {"url": image_source}
+                else:
+                    _MISTRAL_RATE_LIMITER.wait()
+                    complete, image_url = self.mistral_client.chat.complete, image_source
+                response = complete(
                     model=model_id,
                     messages=[
                         {"role": "system", "content": system_prompt},
@@ -589,11 +602,12 @@ class LLMClient:
                             "role": "user",
                             "content": [
                                 {"type": "text", "text": "Décris cette image."},
-                                {"type": "image_url", "image_url": image_source},
+                                {"type": "image_url", "image_url": image_url},
                             ],
                         },
                     ],
                     temperature=0.1,
+                    max_tokens=1000,
                 )
                 content = response.choices[0].message.content
                 return content.strip() if content else ""
@@ -613,14 +627,19 @@ class LLMClient:
 
     def get_agno_scraper_agent(self, instructions: list[str], tools: list = None) -> Agent:
         """
-        Agents still use Mistral for maximum stability in tool use.
+        Uses Mistral (most stable in tool use), or Groq when Mistral is disabled.
         """
-        mistral_model_id = CONFIG.get("mistral", "model", fallback="mistral-large-latest")
-        mistral_model = MistralChat(id=mistral_model_id, api_key=self.mistral_key)
-        
+        if MISTRAL_DISABLED:
+            model = GroqChat(id=CONFIG.get("groq", "model"), api_key=self.groq_key)
+        else:
+            model = MistralChat(
+                id=CONFIG.get("mistral", "model", fallback="mistral-large-latest"),
+                api_key=self.mistral_key,
+            )
+
         return Agent(
-            name="Multilingual BTP Scraper",
-            model=mistral_model, 
+            name="Multilingual Scraper",
+            model=model,
             instructions=instructions,
             tools=tools,
             markdown=True

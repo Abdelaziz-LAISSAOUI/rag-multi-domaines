@@ -100,6 +100,10 @@ scraper_hub_domains:
   - "qualiteconstruction.com"
   - "proreno.fr"
 
+# Pages à lire directement, même si leur URL ressemble à une page d'index
+scraper_direct_patterns:
+  - 'inrs\.fr/.*(media\.html|refinrs=)'
+
 source_urls:
   # === FRANÇAIS ===
   - "https://www.inrs.fr/metiers/btp.html"

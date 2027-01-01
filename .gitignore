@@ -1,0 +1,31 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Environnements et dépendances
+env/
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+
+# Documents collectés et fichiers générés
+data/
+course_outputs/
+static/*
+!static/.gitkeep
+logs/
+*.log
+
+# Données de LibreChat
+LibreChat_BTP/data-node/
+LibreChat_BTP/meili_data*/
+LibreChat_BTP/images/
+LibreChat_BTP/uploads/
+
+# Système
+.DS_Store
+__MACOSX/
+.vscode/
+.idea/

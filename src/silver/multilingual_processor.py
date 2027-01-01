@@ -28,7 +28,7 @@ import gc
 
 # Configuration
 MIN_TOKENS = 50   # Web pages are often short — don't discard them
-MAX_TOKENS = 2000
+MAX_TOKENS = CONFIG.getint("chunking", "max_tokens", fallback=2000)
 TOKENIZER_ENCODING = "cl100k_base"
 ENCODER = tiktoken.get_encoding(TOKENIZER_ENCODING)
 
@@ -241,6 +241,26 @@ def _build_chunk_doc(doc_id, content_hash, chunk_index, doc, abstract_data, text
     }
 
 
+def _split_long_paragraph(paragraph: str) -> list[str]:
+    """
+    Cut a paragraph larger than MAX_TOKENS at line or sentence ends. PDF pages
+    have no blank lines, so a whole page arrives as one paragraph.
+    """
+    if count_tokens(paragraph) <= MAX_TOKENS:
+        return [paragraph]
+    pieces, current, size = [], "", 0
+    for part in re.split(r"(?<=\n)|(?<=[.!?;]) ", paragraph):
+        part_size = count_tokens(part)
+        if current and size + part_size > MAX_TOKENS:
+            pieces.append(current)
+            current, size = "", 0
+        separator = "" if not current or current.endswith("\n") else " "
+        current += separator + part
+        size += part_size
+    pieces.append(current)
+    return pieces
+
+
 def process_document_ultra_light(doc):
     """
     ULTRA LIGHT: Process chunks one-by-one, write immediately.
@@ -289,7 +309,11 @@ def process_document_ultra_light(doc):
         offset_heading_lookup = _build_offset_heading_lookup(raw_text, section_headings) if section_headings else []
 
         # 3. Chunk document into paragraphs
-        paragraphs = re.split(r'\n\s*\n', raw_text)
+        paragraphs = [
+            piece
+            for paragraph in re.split(r'\n\s*\n', raw_text)
+            for piece in _split_long_paragraph(paragraph)
+        ]
         current_chunk = []
         current_tokens = 0
         chunk_index = 0

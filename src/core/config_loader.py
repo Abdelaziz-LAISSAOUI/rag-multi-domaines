@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
 class ConfigLoader:
     """Enhanced configuration loader with absolute path resolution and universal env injection"""
     
@@ -23,6 +25,10 @@ class ConfigLoader:
         # Go up 3 levels to find project root (src/core/ -> src/ -> root)
         project_root = current_file.parent.parent.parent
         
+        # Local secrets (BTP_*) live in the untracked .env file. Variables already
+        # set in the real environment keep priority over it.
+        load_dotenv(project_root / ".env")
+
         # Handle Environment specific configs (e.g., config.development.ini)
         env = os.getenv("BTP_ENV", "development")
         if config_filename == "config.ini" and env != "development":
