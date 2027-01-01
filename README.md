@@ -35,6 +35,7 @@ changer ensuite, il faut le modifier dans Neo4j, pas seulement dans `.env`.
 | --- | --- |
 | `run_pipeline.py --bronze` | Collecte les sources du profil actif |
 | `run_pipeline.py --bronze --limit 10 --per-source 1` | Petite collecte d'essai |
+| `run_pipeline.py --bronze --source ecologie.gouv.fr` | Une seule source |
 | `run_pipeline.py --silver` | Découpe, résume et légende les images |
 | `run_pipeline.py --gold` | Indexe (mots-clés, vecteurs, graphe) |
 | `run_pipeline.py --full` | Enchaîne les trois |

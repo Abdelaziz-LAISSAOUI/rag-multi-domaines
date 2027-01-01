@@ -263,7 +263,7 @@ def _split_long_paragraph(paragraph: str) -> list[str]:
 
 def process_document_ultra_light(doc):
     """
-    ULTRA LIGHT: Process chunks one-by-one, write immediately.
+    ULTRA LIGHT: Process chunks one-by-one, write them per document.
     NO batch embedding - process each chunk individually.
     """
     try:
@@ -317,7 +317,9 @@ def process_document_ultra_light(doc):
         current_chunk = []
         current_tokens = 0
         chunk_index = 0
-        chunks_saved = 0
+        # Written in one go at the end: a document interrupted midway must leave no
+        # chunk behind, or the incremental check would take it for finished.
+        chunk_docs = []
 
         # Running structural state as we walk paragraphs in order
         current_page = None          # PDF: page number of the last [PAGE N] marker seen
@@ -363,9 +365,7 @@ def process_document_ultra_light(doc):
                         )
                         chunk_doc["vector"] = vector
 
-                        # Save immediately - ONE chunk at a time
-                        MONGO_CORE.chunks_collection.insert_one(chunk_doc)
-                        chunks_saved += 1
+                        chunk_docs.append(chunk_doc)
                         chunk_index += 1
 
                         # CRITICAL: Clear everything from memory
@@ -404,8 +404,7 @@ def process_document_ultra_light(doc):
                     )
                     chunk_doc["vector"] = vector
 
-                    MONGO_CORE.chunks_collection.insert_one(chunk_doc)
-                    chunks_saved += 1
+                    chunk_docs.append(chunk_doc)
 
                     del chunk_doc
                     del vector
@@ -416,7 +415,7 @@ def process_document_ultra_light(doc):
         # at any chunk boundary, save the whole thing as a single chunk.
         # Uses the document's FIRST page/heading, since this whole-doc chunk
         # necessarily starts at the beginning.
-        if chunks_saved == 0 and len(raw_text.strip()) >= 50:
+        if not chunk_docs and len(raw_text.strip()) >= 50:
             logging.warning(f"⚠️ {doc_id}: no chunks met MIN_TOKENS — saving full doc as single chunk")
             fallback_text = _PAGE_MARKER_RE.sub('', raw_text[:4000]).strip()
             vector = EMBEDDING_CORE.get_embedding(fallback_text)
@@ -431,8 +430,10 @@ def process_document_ultra_light(doc):
                     page_number=first_page, section_title=first_section,
                 )
                 chunk_doc["vector"] = vector
-                MONGO_CORE.chunks_collection.insert_one(chunk_doc)
-                chunks_saved = 1
+                chunk_docs.append(chunk_doc)
+
+        if chunk_docs:
+            MONGO_CORE.chunks_collection.insert_many(chunk_docs)
 
         # Final cleanup
         del raw_text
@@ -440,7 +441,7 @@ def process_document_ultra_light(doc):
         del abstract_data
         gc.collect()
 
-        return f"✅ Processed {doc_id}", chunks_saved
+        return f"✅ Processed {doc_id}", len(chunk_docs)
 
     except Exception as e:
         logging.error(f"❌ Error {doc.get('document_id')}: {e}")
@@ -511,7 +512,7 @@ def process_multilingual_data():
     - No parallel processing
     - No batch embedding
     - Process one chunk at a time
-    - Write immediately to MongoDB
+    - Write each document to MongoDB once complete
     - Aggressive garbage collection
     """
     print("\n" + "="*80)

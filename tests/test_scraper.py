@@ -4,6 +4,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import fitz
 import pytest
 
 from src.bronze import ai_scraper, robots
@@ -21,7 +22,7 @@ class Site(BaseHTTPRequestHandler):
         if self.path == "/robots.txt":
             status = Site.robots_status
             body = "User-agent: *\nDisallow: /prive\nDisallow: /*.pdf$\nCrawl-delay: 2\n"
-        elif self.path == "/absente":
+        elif self.path.startswith("/absente"):
             status = 404
         elif self.path == "/hub":
             body = (
@@ -103,8 +104,9 @@ def test_failed_page_does_not_keep_previous_text(site, browser):
     assert "contenu de /a" not in json.loads(browser.get_webpage_text())["text"]
 
 
-def test_http_error_page_is_not_stored(site, browser):
-    assert browser.smart_scrape(f"{site}/absente") == "UNREACHABLE"
+@pytest.mark.parametrize("path", ["/absente", "/absente.pdf"])
+def test_http_error_is_not_stored(site, browser, path):
+    assert browser.smart_scrape(site + path) == "UNREACHABLE"
 
 
 def test_llm_failure_keeps_text_with_real_metadata(monkeypatch):
@@ -155,3 +157,16 @@ def test_full_page_is_kept_and_its_pdf_queued_separately(site, browser):
     assert "texte complet" in result["raw_text"]
     assert result["linked_pdf"] == f"{site}/guide/etude.pdf?x=1"
     assert "/guide/etude.pdf?x=1" not in Site.hits
+
+
+def test_long_pdf_is_read_to_the_last_page(browser, tmp_path):
+    path = tmp_path / "guide.pdf"
+    with fitz.open() as pdf:
+        for number in range(1, 61):
+            page = pdf.new_page()
+            page.insert_textbox(page.rect, f"Page {number} " + "texte du guide " * 250, fontsize=8)
+        pdf.save(path)
+    browser.downloaded_files.append(str(path))
+    data = json.loads(browser.read_downloaded_pdf())
+    assert len(data["text"]) > 150_000
+    assert "[PAGE 60]" in data["text"]

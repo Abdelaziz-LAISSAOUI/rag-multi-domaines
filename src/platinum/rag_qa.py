@@ -10,6 +10,7 @@ import logging
 import re
 
 from src.gold.hybrid_retriever import retrieve_for_rag, add_citation_links, format_sources_block
+from src.core.grounding import plain_typography
 from src.core.llm_client import LLM_CORE
 from src.core.config_loader import CONFIG
 from src.core.domain_profile import CURRENT_DOMAIN
@@ -114,7 +115,11 @@ def _flag_ungrounded_codes(answer: str, knowledge_base: str) -> tuple[str, list[
     if not isinstance(answer, str):
         answer = str(answer) if answer is not None else ""
 
-    blocks = _parse_knowledge_blocks(knowledge_base)
+    answer = plain_typography(answer)
+    blocks = {
+        sid: plain_typography(text)
+        for sid, text in _parse_knowledge_blocks(knowledge_base).items()
+    }
     if not blocks or not answer:
         return answer, flagged
 

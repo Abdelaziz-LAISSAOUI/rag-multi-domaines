@@ -24,6 +24,18 @@ _STOP = {"dans", "pour", "avec", "sont", "entre", "leurs", "leur", "etre", "tous
 _STEM = 6
 
 
+_SPACES = re.compile(r"[\u00a0\u2000-\u200a\u202f\u205f\u3000]")
+_HYPHENS = re.compile(r"[\u2010\u2011\u2212]")
+
+
+def plain_typography(text: str) -> str:
+    """
+    Replace typographic spaces and hyphens by plain ones. Some models write
+    "NF EN\\u202f13670": identical on screen, but not when compared to a source.
+    """
+    return _HYPHENS.sub("-", _SPACES.sub(" ", text))
+
+
 def fold(text) -> str:
     t = unicodedata.normalize("NFKD", str(text or "").lower())
     t = "".join(c for c in t if not unicodedata.combining(c))

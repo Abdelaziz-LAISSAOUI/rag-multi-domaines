@@ -123,6 +123,18 @@ _MAX_LINK_DENSITY = 0.6
 _THIN_PAGE_CHARS = 3000
 
 
+# Safety limit against abnormal files, far above a long technical guide
+_MAX_DOCUMENT_CHARS = CONFIG.getint("scraper", "max_document_chars", fallback=1_000_000)
+
+
+def _limit_text(text: str, origin: str) -> str:
+    if len(text) > _MAX_DOCUMENT_CHARS:
+        logging.warning(
+            f"⚠️ {origin}: only {_MAX_DOCUMENT_CHARS} of {len(text)} characters kept"
+        )
+    return text[:_MAX_DOCUMENT_CHARS]
+
+
 def is_utility_url(url: str) -> bool:
     path = urlparse(url).path.lower()
     return any(re.search(pattern, path) for pattern in _UTILITY_PATTERNS)
@@ -467,6 +479,9 @@ class InteractiveBrowserToolkit(Toolkit):
                 print(f"  ⚡ Smart scrape: direct PDF")
                 try:
                     return self._read_remote_pdf(url, url)
+                except requests.HTTPError as e:
+                    print(f"  ⏭️  HTTP {e.response.status_code}: {url}")
+                    return "UNREACHABLE"
                 except Exception as e:
                     print(f"  ⚠️ Direct PDF download failed: {e}")
                     return None
@@ -984,7 +999,7 @@ class InteractiveBrowserToolkit(Toolkit):
                 text = self.page.content()
 
             return json.dumps({
-                "text": text[:50000],
+                "text": _limit_text(text, self.page.url),
                 "headings": headings[:40],
                 "char_count": len(text),
                 "image_urls": image_urls,
@@ -1114,7 +1129,7 @@ class InteractiveBrowserToolkit(Toolkit):
                 })
 
             return json.dumps({
-                "text": full_text[:150000],
+                "text": _limit_text(full_text, last_file),
                 "pages": pages_data,
                 "total_pages": len(pages_data),
                 "images": extracted_images,
@@ -1282,8 +1297,11 @@ def _count_raw_docs() -> int:
     return MONGO_CORE.raw_collection.count_documents({})
 
 
-def scrape_multilingual_sources(limit: int | None = None, per_source: int | None = None):
+def scrape_multilingual_sources(
+    limit: int | None = None, per_source: int | None = None, source: str | None = None
+):
     """
+    source:     only scrape the seed URLs containing this text.
     limit:      stop after this many new documents in total.
     per_source: keep at most this many new documents per seed URL.
     """
@@ -1298,6 +1316,12 @@ def scrape_multilingual_sources(limit: int | None = None, per_source: int | None
     if not seed_urls:
         print("⚠️ No source_urls defined in the active domain profile or config.ini — nothing to scrape.")
         return
+
+    if source:
+        seed_urls = [url for url in seed_urls if source in url]
+        if not seed_urls:
+            print(f"⚠️ No source URL contains '{source}'.")
+            return
 
     browser_kit = InteractiveBrowserToolkit(headless=True)
 

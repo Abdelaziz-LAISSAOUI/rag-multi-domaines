@@ -37,6 +37,9 @@ QDRANT_COLLECTION  = CONFIG.get("qdrant", "collection_name",       fallback=f"{C
 BM25_WEIGHT        = CONFIG.getfloat("hybrid_retriever", "bm25_weight",   fallback=0.25)
 VECTOR_WEIGHT      = CONFIG.getfloat("hybrid_retriever", "vector_weight",  fallback=0.75)
 
+# Passages following the best match, read with it (see add_following_passages)
+FOLLOWING_PASSAGES = CONFIG.getint("hybrid_retriever", "following_passages", fallback=0)
+
 BLOCKED_DOMAINS = CURRENT_DOMAIN.blocked_domains
 
 ES_CLIENT          = Elasticsearch(ES_URL, verify_certs=False, ssl_show_warn=False)
@@ -543,6 +546,57 @@ def hybrid_fuse(
     return diverse_results[:final_k]
 
 
+def add_following_passages(results: list[dict], count: int) -> list[dict]:
+    """
+    Insert the `count` passages that follow the best match in its document.
+
+    A list or procedure is often cut across passages, and only its beginning
+    resembles the question. The lowest-ranked results of other documents give up
+    their place, so the size of the context sent to the LLM does not change.
+    """
+    if not results or count <= 0:
+        return results
+    best = results[0].get("metadata") or {}
+    if best.get("modality") == "image" or best.get("chunk_index") is None:
+        return results
+
+    position = int(best["chunk_index"])
+    try:
+        points, _ = QDRANT_CLIENT.scroll(
+            collection_name=QDRANT_COLLECTION,
+            scroll_filter=RestModels.Filter(must=[
+                RestModels.FieldCondition(key="doc_id", match=RestModels.MatchValue(value=best.get("doc_id"))),
+                RestModels.FieldCondition(key="modality", match=RestModels.MatchValue(value="text")),
+                RestModels.FieldCondition(key="chunk_index", range=RestModels.Range(gt=position, lte=position + count)),
+            ]),
+            limit=count,
+        )
+    except Exception as e:
+        logging.warning(f"⚠️ Could not read the following passages: {e}")
+        return results
+
+    following = [
+        {
+            "text": point.payload.get("text", ""),
+            "metadata": point.payload,
+            "score": results[0].get("score"),
+            "hybrid_score": results[0].get("hybrid_score"),
+            "id": str(point.id),
+            "source": "following",
+        }
+        for point in sorted(points, key=lambda p: p.payload["chunk_index"])
+    ]
+    following_ids = {item["id"] for item in following}
+    others = [r for r in results[1:] if r["id"] not in following_ids]
+    merged = [results[0]] + following + others
+    while len(merged) > len(results):
+        from_other_docs = [
+            r for r in merged if (r.get("metadata") or {}).get("doc_id") != best.get("doc_id")
+        ]
+        merged.remove(from_other_docs[-1] if from_other_docs else merged[-1])
+    return merged
+
+
 # ==========================================================
 # CITATION FORMATTING
 # ==========================================================
@@ -971,6 +1025,7 @@ def retrieve_hybrid(
 
     final_k = max(qdrant_k, es_k)
     final_results = hybrid_fuse(bm25_results, vector_results, final_k)
+    final_results = add_following_passages(final_results, FOLLOWING_PASSAGES)
 
     # ── DEMO: show the fused, post-diversity-cap result actually used ──
     demo_logger.fusion_result(final_results)

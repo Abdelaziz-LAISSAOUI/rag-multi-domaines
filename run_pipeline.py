@@ -73,13 +73,15 @@ def _domain_safety_check():
 # LAYER RUNNERS
 # ==========================================================
 
-def run_bronze_layer(limit: int | None = None, per_source: int | None = None) -> bool:
+def run_bronze_layer(
+    limit: int | None = None, per_source: int | None = None, source: str | None = None
+) -> bool:
     """Bronze Layer: Web scraping, PDF extraction, metadata storage."""
     _section_header("🥉 BRONZE LAYER: Data Ingestion")
     try:
         from src.bronze.ai_scraper import scrape_multilingual_sources
         start = time.time()
-        scrape_multilingual_sources(limit=limit, per_source=per_source)
+        scrape_multilingual_sources(limit=limit, per_source=per_source, source=source)
         print(f"✅ Bronze layer completed in {time.time() - start:.2f}s")
         return True
     except Exception as e:
@@ -396,6 +398,8 @@ def main():
                         help="With --bronze: stop after N new documents")
     parser.add_argument("--per-source", type=int, metavar="N",
                         help="With --bronze: at most N new documents per source URL")
+    parser.add_argument("--source", metavar="TEXT",
+                        help="With --bronze: only the source URLs containing TEXT")
 
     args = parser.parse_args()
 
@@ -413,7 +417,7 @@ def main():
         run_full_pipeline()
     elif args.bronze:
         _domain_safety_check()
-        run_bronze_layer(limit=args.limit, per_source=args.per_source)
+        run_bronze_layer(limit=args.limit, per_source=args.per_source, source=args.source)
     elif args.silver:
         _domain_safety_check()
         run_silver_layer()
