@@ -64,6 +64,7 @@ facets:
   - "procédures pratiques chantier"
   - "risques prévention sécurité"
   - "équipements matériaux mise en oeuvre"
+  - "rénovation énergétique RE2020 performance"
 
 blocked_domains:
   - "hse.gov.uk"
@@ -104,7 +105,15 @@ scraper_hub_domains:
 scraper_direct_patterns:
   - 'inrs\.fr/.*(media\.html|refinrs=)'
 
+# Licence et conditions de chaque source : docs/sources-btp.md
 source_urls:
+  # === RÉGLEMENTATION ÉNERGÉTIQUE (licence ouverte Etalab 2.0) ===
+  - "https://www.ecologie.gouv.fr/politiques-publiques/reglementation-environnementale-re2020"
+  - "https://rt-re-batiment.developpement-durable.gouv.fr/dpe-logement-a786.html"
+  - "https://rt-re-batiment.developpement-durable.gouv.fr/l-etancheite-a-l-air-des-batiments-a150.html"
+  - "https://rt-re-batiment.developpement-durable.gouv.fr/IMG/pdf/2026-09-11_guide-re2020-cerema.pdf"
+  - "https://www.ecologie.gouv.fr/politiques-publiques/construction-renovation-reglementation-du-batiment"
+
   # === FRANÇAIS ===
   - "https://www.inrs.fr/metiers/btp.html"
   - "https://www.inrs.fr/publications/fiches-solutions.html"
@@ -117,7 +126,6 @@ source_urls:
   - "https://www.batirama.com/article/12088-nf-dtu-21-execution-des-ouvrages-en-beton.html"
   - "https://www.toutsurlebeton.fr/le-ba-ba-du-beton/le-dtu-21-la-norme-dexecution-des-ouvrages-en-beton/"
   - "https://www.batiweb.com/actualites/vie-pratique/dtu-21-beton-arme-guide-complet-46519"
-  - "https://www.batiadvisor.fr/dtu-21-execution-des-ouvrages-en-beton/"
   - "https://www.infociments.fr/"
 
   # Autres familles de DTU (charpente bois, couverture, plâtrerie)
@@ -134,8 +142,7 @@ source_urls:
   - "https://eurocodes.jrc.ec.europa.eu/publications"
 
     # === PATHOLOGIES BÂTIMENT (AQC) — riche en photos annotées et schémas ===
-  - "https://programmeprofeel.fr/ressources/"
-  - "https://catalogue.programmepacte.fr/"
+  - "https://www.proreno.fr/"   # remplace programmeprofeel.fr, qui y redirige
   - "https://qualiteconstruction.com/centre-de-ressources/"
   
   # === INFRASTRUCTURES & OUVRAGES D'ART ===
